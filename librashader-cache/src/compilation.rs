@@ -24,9 +24,7 @@ where
     Glslang: ShaderInputCompiler<T>,
 {
     fn compile(source: &ShaderSource) -> Result<CachedCompilation<T>, ShaderCompileError> {
-        let cache = crate::cache::internal::get_cache();
-
-        let Ok(cache) = cache else {
+        let Some(cache) = crate::cache::internal::get_cache() else {
             return Ok(CachedCompilation {
                 compilation: Glslang::compile(source)?,
             });
@@ -62,11 +60,7 @@ where
         if let Ok(updated) =
             bincode::serde::encode_to_vec(&compilation.compilation, bincode::config::standard())
         {
-            let Ok(()) =
-                crate::cache::internal::set_blob(&cache, "spirv", key.as_bytes(), &updated)
-            else {
-                return Ok(compilation);
-            };
+            let _ = crate::cache::internal::set_blob(&cache, "spirv", key.as_bytes(), &updated);
         }
 
         Ok(compilation)

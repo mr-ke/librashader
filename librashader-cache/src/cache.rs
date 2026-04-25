@@ -3,20 +3,16 @@ use crate::key::CacheKey;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub(crate) mod internal {
-    #[derive(Debug, Error)]
-    enum CatchPanicError {
-        #[error("a panic ocurred when loading the database")]
-        Panic(Box<dyn Any + Send + 'static>),
-    }
-
     use platform_dirs::AppDirs;
-    use std::any::Any;
     use std::error::Error;
     use std::panic::catch_unwind;
     use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
 
     use persy::{ByteVec, Config, Persy, ValueMode};
-    use thiserror::Error;
+
+    static CACHE_INSTANCE: OnceLock<Option<Persy>> = OnceLock::new();
+    static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     pub(crate) fn get_cache_dir() -> Result<PathBuf, Box<dyn Error>> {
         let cache_dir = if let Some(cache_dir) =
@@ -61,9 +57,13 @@ pub(crate) mod internal {
         let _ = std::fs::remove_file(path).ok();
     }
 
-    pub(crate) fn get_cache() -> Result<Persy, Box<dyn Error>> {
-        let cache_dir = get_cache_dir()?;
-        match catch_unwind(|| {
+    fn init_cache() -> Option<Persy> {
+        let cache_dir = match get_cache_dir() {
+            Ok(dir) => dir,
+            Err(_) => return None,
+        };
+
+        let result = catch_unwind(|| {
             Persy::open_or_create_with(
                 &cache_dir.join("librashader.db.1"),
                 Config::new(),
@@ -73,17 +73,23 @@ pub(crate) mod internal {
                     Ok(())
                 },
             )
-        }) {
-            Ok(Ok(conn)) => Ok(conn),
-            Ok(Err(e)) => {
+        });
+
+        match result {
+            Ok(Ok(conn)) => Some(conn),
+            Ok(Err(_)) => {
                 remove_cache();
-                Err(e)?
+                None
             }
-            Err(e) => {
+            Err(_) => {
                 remove_cache();
-                Err(CatchPanicError::Panic(e))?
+                None
             }
         }
+    }
+
+    pub(crate) fn get_cache() -> Option<Persy> {
+        CACHE_INSTANCE.get_or_init(init_cache).clone()
     }
 
     pub(crate) fn get_blob(
@@ -105,6 +111,17 @@ pub(crate) mod internal {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), Box<dyn Error>> {
+        if conn.exists_index(index)? {
+            if let Some(existing) = conn.get::<_, ByteVec>(index, &ByteVec::from(key))?.next() {
+                if existing.to_vec() == value {
+                    return Ok(());
+                }
+            }
+        }
+
+        let write_lock = WRITE_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = write_lock.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
+
         let mut tx = conn.begin()?;
         if !tx.exists_index(index)? {
             tx.create_index::<ByteVec, ByteVec>(index, ValueMode::Replace)?;
@@ -137,9 +154,7 @@ where
     }
 
     catch_unwind(|| {
-        let cache = internal::get_cache();
-
-        let Ok(cache) = cache else {
+        let Some(cache) = internal::get_cache() else {
             return Ok(load(factory(keys)?)?);
         };
 
@@ -199,9 +214,7 @@ where
     }
 
     catch_unwind(AssertUnwindSafe(|| {
-        let cache = internal::get_cache();
-
-        let Ok(cache) = cache else {
+        let Some(cache) = internal::get_cache() else {
             return Ok(restore_pipeline(None)?);
         };
 
